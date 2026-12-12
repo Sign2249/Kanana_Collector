@@ -86,15 +86,6 @@ python kanana_renderer.py "response json\histories_20261212_204500.json"
 | `--no-meta` | 포렌식 주석을 숨기고 앱 화면처럼만 보여 줍니다. 주석은 HTML 안에 그대로 남습니다 |
 | `--no-images` | 상품·장소 썸네일을 외부에서 불러오지 않고 자리표시로 대신합니다 |
 
-### 재구성하는 내용
-
-- **메시지:** 사용자 질의(USER), 카나나 응답(LLM), 처리 상태(PROGRESS), 정확성 경고(WARN). LLM 응답의 마크다운(제목, 목록, 표, 인용, 굵게, 링크)은 화면 서식으로 바꿉니다
-- **26.4.x 카드:** WELCOME, REMINDER, NUDGE, PLACE_CARD_LIST
-- **26.7.2 이후 카드 (UI_CONTENT):**
-  - 블록: TEXT, SUGGEST, ACTIONS, COMMERCE(상품), COLLECTION(장소 지도와 카드)
-  - 출처 목록
-  - 사용자 질의 없이 생성된 선제 제안(nudge)
-
 ### 포렌식 주석과 자동 대조
 
 화면의 파란 상자는 실제 앱 화면에는 없는 정보입니다. 분석을 위해 덧붙였습니다.

@@ -174,7 +174,6 @@ class Ctx:
 
 class TurnState:
     def __init__(self, conv):
-        self.conv = conv
         self.refs = []
         self.biz = None
         self.nudge_ids = []
@@ -404,7 +403,7 @@ def render_collection(b, ctx):
         if sec_places:
             out.append(map_svg(sec_places))
         cards = "".join(commerce_card(x, ctx, grid=True) if x.get("type") == "COMMERCE_BLOCK"
-                        else render_block(x, ctx, None) for x in sec.get("blocks") or [])
+                        else render_block(x, ctx) for x in sec.get("blocks") or [])
         out.append(f"<div class='carousel'>{cards}</div>")
     return "".join(out)
 
@@ -431,7 +430,7 @@ def map_svg(places):
             + fx("지도 좌표<br>" + coords))
 
 
-def render_block(b, ctx, st):
+def render_block(b, ctx):
     t = b.get("type")
     m = b.get("message", {}) or {}
     if t == "TEXT_BLOCK":
@@ -460,7 +459,7 @@ def render_ui_content(cdata, ctx, st):
         st.nudge_ids.append(md.get("nudgeId"))
     if msg.get("shareable") is False:
         st.shareable = False
-    return "".join(render_block(b, ctx, st) for b in msg.get("blocks") or [])
+    return "".join(render_block(b, ctx) for b in msg.get("blocks") or [])
 
 
 # ----------------------------- 턴 렌더링 -----------------------------
@@ -480,7 +479,7 @@ SVG_SHARE = ("<svg viewBox='0 0 24 24' width='17' height='17' fill='none' stroke
 def footer_row(ctx, st, with_icons=True):
     out = ""
     if st.biz:
-        out += f"<div class='biz'>사업자 정보 ⌄</div>" + fx(f"businessInfoType {esc(str(st.biz))}")
+        out += "<div class='biz'>사업자 정보 ⌄</div>" + fx(f"businessInfoType {esc(str(st.biz))}")
     if st.nudge_ids:
         out += ("<div class='nudge-note'>이 제안은 어떻게 만들어졌나요? <u>더 알아보기</u></div>"
                 + fx("선제 제안(nudge) · nudgeId " + ", ".join(esc(str(x)) for x in st.nudge_ids)))
@@ -498,11 +497,11 @@ def footer_row(ctx, st, with_icons=True):
                 doms.append(d)
         dots = "".join(f"<span class='src-dot'>{esc(d[:1].upper())}</span>" for d in doms[:3])
         src = f"<span class='src-chip'>{dots} 출처</span>"
-        out_refs = "".join(f"<li>{esc(r.get('domain', ''))} — {esc(r.get('url', ''))}</li>" for r in st.refs)
     if icons or src:
         out += f"<div class='fb-row'>{icons}<span class='sp'></span>{src}</div>"
     if st.refs:
-        out += fx(f"<details><summary>출처 {len(st.refs)}건</summary><ol>{out_refs}</ol></details>")
+        lis = "".join(f"<li>{esc(r.get('domain', ''))} — {esc(r.get('url', ''))}</li>" for r in st.refs)
+        out += fx(f"<details><summary>출처 {len(st.refs)}건</summary><ol>{lis}</ol></details>")
     return out
 
 

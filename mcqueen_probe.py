@@ -28,6 +28,7 @@ import sqlite3
 import sys
 import tempfile
 from collections import OrderedDict
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -204,12 +205,9 @@ def call_histories_h2(headers: dict, url: str, params: dict):
     except ImportError:
         sys.exit('[ERROR] --http2 사용을 위해 설치 필요: pip install "httpx[http2]"')
 
-    # http2=True 설정 + 자동 헤더 비활성화
     with httpx.Client(http2=True, headers={}, timeout=15.0) as client:
-        # httpx 는 기본적으로 user-agent 등을 자동 부여하므로
-        # client.headers 를 비우고 우리 헤더만 사용
         req = client.build_request("GET", url, params=params, headers=headers)
-        # 자동 추가된 헤더(host 제외)를 제거하고 우리가 준 순서로 재설정
+        # httpx 가 자동으로 붙인 헤더(host 제외)를 지우고 원본 순서로 다시 넣는다
         for h in list(req.headers.keys()):
             if h.lower() not in ("host",):
                 del req.headers[h]
@@ -234,15 +232,6 @@ def dump_request(prepared, http2: bool) -> str:
         if k.lower() == "host":
             continue
         lines.append(f"{k}: {v}")
-    body = getattr(prepared, "body", None) or getattr(prepared, "content", None)
-    if body:
-        if isinstance(body, (bytes, bytearray)):
-            try:
-                body = body.decode()
-            except UnicodeDecodeError:
-                body = repr(body)
-        lines.append("")
-        lines.append(body)
     return "\n".join(lines)
 
 
@@ -304,11 +293,14 @@ def main():
         print("\n[채택된 쿠키 값]")
         for k in COOKIE_ORDER:
             if k in cookies:
-                marker = " (제외됨)" if k in exclude else ""
-                if args.minimal and k not in REQUIRED:
-                    marker = " (--minimal 로 제외)"
                 if k == "_T_ANO" and not args.with_tano:
                     marker = " (--with-tano 미설정으로 제외)"
+                elif args.minimal and k not in REQUIRED:
+                    marker = " (--minimal 로 제외)"
+                elif k in exclude:
+                    marker = " (제외됨)"
+                else:
+                    marker = ""
                 v = cookies[k]
                 disp = v if len(v) <= 60 else v[:57] + "..."
                 print(f"  {k:10} = {disp}{marker}")
@@ -360,10 +352,9 @@ def main():
         print("  (없음)")
 
     print("\n--- Body ---")
-    parsed_json = None
+    data = None
     try:
         data = resp.json()
-        parsed_json = data
         body = json.dumps(data, ensure_ascii=False, indent=2)
         if len(body) > 3000:
             print(body[:3000] + "\n... (truncated)")
@@ -381,11 +372,9 @@ def main():
 
     # --save 처리
     if args.save is not None:
-        if parsed_json is None:
+        if data is None:
             print("\n[SAVE] 응답이 JSON 이 아니어서 저장하지 않습니다.", file=sys.stderr)
         else:
-            from datetime import datetime
-
             # 저장 폴더: 프로젝트 루트의 "response json"
             # (스크립트 파일 기준이라 실행 위치와 무관하게 항상 같은 곳)
             response_dir = Path(__file__).resolve().parent.parent / "response json"
@@ -410,7 +399,7 @@ def main():
 
             out_path.parent.mkdir(parents=True, exist_ok=True)
             with out_path.open("w", encoding="utf-8") as f:
-                json.dump(parsed_json, f, ensure_ascii=False, indent=2)
+                json.dump(data, f, ensure_ascii=False, indent=2)
             print(f"\n[SAVE] {out_path.resolve()}  ({out_path.stat().st_size:,} bytes)")
 
 

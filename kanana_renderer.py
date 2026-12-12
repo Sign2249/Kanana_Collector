@@ -5,7 +5,7 @@ Kanana 대화 내역 API 응답(JSON) -> 카나나 채팅방 화면 형태의 HT
 사용법:
     python kanana_renderer.py <input.json>            -> <input>.html
     python kanana_renderer.py <input.json> -o out.html
-    python kanana_renderer.py                          -> 'response json' 폴더의 모든 json
+    python kanana_renderer.py                          -> 현재 작업 폴더의 'response json' 폴더 안 모든 json
 
 옵션:
     --theme auto|v1|v2   화면 양식. v1 = 26.4.x 화면(말풍선형), v2 = 26.7.2 이후 화면.
@@ -848,9 +848,6 @@ __CHAT__
 """
 
 
-RESPONSE_DIR = Path(__file__).resolve().parent.parent / "response json"
-
-
 def render_file(in_path, out_path, theme="auto", meta=True, images=True):
     raw = in_path.read_bytes()
     data = json.loads(raw.decode("utf-8"))
@@ -895,14 +892,14 @@ def render_file(in_path, out_path, theme="auto", meta=True, images=True):
 def main():
     ap = argparse.ArgumentParser(description="Kanana 대화 내역 JSON -> 채팅 화면 HTML")
     ap.add_argument("input", nargs="?", default=None,
-                    help="histories JSON 파일 또는 폴더 (생략 시 'response json' 폴더 전체)")
+                    help="histories JSON 파일 또는 폴더 (생략 시 현재 작업 폴더의 'response json' 폴더 전체)")
     ap.add_argument("-o", "--output", default=None, help="출력 HTML 경로 (단일 파일일 때만)")
     ap.add_argument("--theme", choices=["auto", "v1", "v2"], default="auto")
     ap.add_argument("--no-meta", action="store_true", help="포렌식 주석을 화면에서 숨김")
     ap.add_argument("--no-images", action="store_true", help="원격 이미지를 불러오지 않음")
     a = ap.parse_args()
 
-    in_path = Path(a.input) if a.input else RESPONSE_DIR
+    in_path = Path(a.input) if a.input else Path.cwd() / "response json"
     if not in_path.exists():
         raise SystemExit(f"[!] 경로를 찾을 수 없습니다: {in_path}")
     kw = dict(theme=a.theme, meta=not a.no_meta, images=not a.no_images)

@@ -274,8 +274,8 @@ def main():
         const="auto",
         default=None,
         metavar="PATH",
-        help="응답 JSON 을 파일로 저장. 경로 미지정 시 자동 파일명 "
-        "(histories_YYYYMMDD_HHMMSS[_커서prefix].json) 사용",
+        help="응답 JSON 을 파일로 저장. 경로 미지정 시 현재 작업 폴더의 "
+        "'response json' 폴더에 자동 파일명(histories_YYYYMMDD_HHMMSS[_커서prefix].json)으로 저장",
     )
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
@@ -375,9 +375,8 @@ def main():
         if data is None:
             print("\n[SAVE] 응답이 JSON 이 아니어서 저장하지 않습니다.", file=sys.stderr)
         else:
-            # 저장 폴더: 프로젝트 루트의 "response json"
-            # (스크립트 파일 기준이라 실행 위치와 무관하게 항상 같은 곳)
-            response_dir = Path(__file__).resolve().parent.parent / "response json"
+            # 기본 저장 폴더: 현재 작업 폴더 아래 "response json"
+            response_dir = Path.cwd() / "response json"
 
             def auto_name() -> str:
                 ts = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -393,7 +392,7 @@ def main():
                 # 디렉토리만 지정된 경우 자동 파일명 추가
                 if out_path.is_dir():
                     out_path = out_path / auto_name()
-                # 파일명만 주고 폴더 지정이 없으면 response json 폴더에 저장
+                # 파일명만 주고 폴더 지정이 없으면 기본 저장 폴더에 저장
                 elif out_path.parent == Path("."):
                     out_path = response_dir / out_path.name
 

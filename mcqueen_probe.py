@@ -16,21 +16,33 @@ mcqueen.kakao.com 카나나 채팅 히스토리 조회 실험 도구
     # CASE 2: HTTP/2 + _T_ANO 포함 + _kadu, _kau 제외
     python mcqueen_probe.py /path/to/Cookies -v --http2 --with-tano --exclude _kadu _kau
 
+    # 연속 조회: hasMore 가 false 가 될 때까지 lastIndexedId 로 이어서 조회
+    python mcqueen_probe.py Cookies --size 20 --all --save
+
+    # 기간 조회: 종료 시각부터 이전 턴을 이어서 조회하고, 기간 안의 턴만 저장
+    python mcqueen_probe.py Cookies --size 20 --start "2026-12-13 00:00" --end "2026-12-13 23:59:59" --save
+
 설치:
     pip install requests
     pip install "httpx[http2]"   # --http2 사용 시
 """
 
 import argparse
+import hashlib
 import json
 import shutil
 import sqlite3
 import sys
 import tempfile
+import time
 from collections import OrderedDict
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse
+
+__version__ = "1.1.0"
+
+KST = timezone(timedelta(hours=9))
 
 # 쿠키 목록. 순서가 곧 Cookie 헤더 안에서의 순서(원본 캡처와 동일).
 COOKIE_ORDER = [
@@ -235,6 +247,253 @@ def dump_request(prepared, http2: bool) -> str:
     return "\n".join(lines)
 
 
+# ----------------------------- 연속·기간 조회 -----------------------------
+
+TIME_FORMATS = ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M",
+                "%Y-%m-%dT%H:%M", "%Y-%m-%d")
+
+
+def parse_kst(s: str, end_of_day: bool = False) -> datetime:
+    """'YYYY-MM-DD[ HH:MM[:SS]]' 를 KST 시각으로 해석한다.
+
+    시작 시각은 입력한 단위의 처음, 종료 시각(end_of_day=True)은 입력한 단위의 끝으로 본다.
+    예) 종료 '2026-12-13' -> 23:59:59.999, '2026-12-13 21:00' -> 21:00:59.999,
+        '2026-12-13 21:00:05' -> 21:00:05.999 (턴 timestamp 는 밀리초 단위이므로)
+    """
+    s = s.strip()
+    unit = {"%Y-%m-%d": timedelta(days=1), "%Y-%m-%d %H:%M": timedelta(minutes=1),
+            "%Y-%m-%dT%H:%M": timedelta(minutes=1)}
+    for fmt in TIME_FORMATS:
+        try:
+            dt = datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+        if end_of_day:
+            dt = dt + unit.get(fmt, timedelta(seconds=1)) - timedelta(milliseconds=1)
+        return dt.replace(tzinfo=KST)
+    sys.exit(f"[ERROR] 시각 형식을 해석할 수 없습니다: {s!r} (예: 2026-12-13 21:00:00)")
+
+
+def to_ms(dt: datetime) -> int:
+    return int(dt.timestamp() * 1000)
+
+
+def fmt_ms(ms) -> str:
+    if ms is None:
+        return "-"
+    dt = datetime.fromtimestamp(ms / 1000, tz=KST)
+    return f"{dt:%Y-%m-%d %H:%M:%S}.{dt.microsecond // 1000:03d}"
+
+
+def cursor_before(unix_sec: int) -> str:
+    """unix_sec 초 이전에 색인된 턴부터 조회하는 lastIndexedId.
+
+    lastIndexedId 는 24자리 16진수이고 앞 8자리(4바이트)가 Unix 시각(초)이다.
+    서버는 이 값보다 작은 ID 의 턴부터 최신순으로 돌려준다.
+    """
+    return f"{unix_sec:08x}" + "0" * 16
+
+
+def cursor_time(cursor: str):
+    try:
+        return datetime.fromtimestamp(int(cursor[:8], 16), tz=KST).strftime("%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError):
+        return "?"
+
+
+def send_request(headers, url, params, http2):
+    if http2:
+        return call_histories_h2(headers, url, params)
+    return call_histories_h1(headers, url, params)
+
+
+def collect_pages(args, headers, url, start_ms, end_ms):
+    """lastIndexedId 로 이전 턴을 이어서 조회한다.
+
+    멈추는 조건 (먼저 만족하는 것):
+      1) 응답의 hasMore 가 false
+      2) 페이지에서 가장 오래된 턴의 timestamp 가 시작 시각보다 이전 (--start 지정 시)
+      3) --max-pages 에 도달
+      4) 응답에 lastIndexedId 가 없거나 직전 커서와 같음 (무한 반복 방지)
+    """
+    if args.last_indexed_id:
+        cursor = args.last_indexed_id
+    elif end_ms is not None:
+        # lastIndexedId 의 시각은 턴 timestamp 보다 늦을 수 있다(실측 최대 약 13초).
+        # 종료 시각에 커서를 딱 맞추면 경계 직전 턴이 빠질 수 있으므로 여유 시간만큼 뒤에서 시작하고,
+        # 기간 판정은 저장 단계에서 턴의 timestamp 로 한다.
+        cursor = cursor_before(end_ms // 1000 + 1 + args.margin)
+    else:
+        cursor = None
+
+    pages, stop_reason = [], None
+    while True:
+        params = {"size": args.size}
+        if cursor:
+            params["lastIndexedId"] = cursor
+        prepared, resp = send_request(headers, url, params, args.http2)
+        if not pages and args.verbose:
+            print("=== 첫 요청 (실제 전송된 형태) ===")
+            print(dump_request(prepared, http2=args.http2))
+            print()
+
+        status = getattr(resp, "status_code", None)
+        body = resp.content
+        page = {
+            "page": len(pages) + 1,
+            "requestedAt": datetime.now(KST).isoformat(timespec="milliseconds"),
+            "requestLastIndexedId": cursor,
+            "status": status,
+            "sha256": hashlib.sha256(body).hexdigest(),
+            "bytes": len(body),
+        }
+        try:
+            data = json.loads(body.decode("utf-8"))
+        except ValueError:
+            data = None
+        page["_body"], page["_data"] = body, data
+        pages.append(page)
+
+        if status != 200 or not isinstance(data, dict):
+            stop_reason = f"HTTP {status} 또는 JSON 아님"
+            print(f"[page {page['page']:>3}] 중단: {stop_reason}", file=sys.stderr)
+            break
+
+        hs = data.get("histories") or []
+        ts = [h.get("timestamp") for h in hs if isinstance(h.get("timestamp"), int)]
+        page.update(turns=len(hs), hasMore=data.get("hasMore"),
+                    lastIndexedId=data.get("lastIndexedId"),
+                    newest=max(ts) if ts else None, oldest=min(ts) if ts else None)
+        cur_disp = f"{cursor} ({cursor_time(cursor)})" if cursor else "(최근부터)"
+        print(f"[page {page['page']:>3}] cursor {cur_disp} -> 턴 {len(hs):>3}  "
+              f"{fmt_ms(page['oldest'])} ~ {fmt_ms(page['newest'])}  hasMore={page['hasMore']}")
+
+        if not data.get("hasMore"):
+            stop_reason = "hasMore=false"
+            break
+        if start_ms is not None and page["oldest"] is not None and page["oldest"] < start_ms:
+            stop_reason = "시작 시각 이전 턴에 도달"
+            break
+        if args.max_pages and len(pages) >= args.max_pages:
+            stop_reason = f"--max-pages {args.max_pages} 도달"
+            break
+        nxt = data.get("lastIndexedId")
+        if not nxt or nxt == cursor:
+            stop_reason = "다음 lastIndexedId 없음 또는 직전 커서와 같음"
+            break
+        cursor = nxt
+        if args.delay > 0:
+            time.sleep(args.delay)
+    return pages, stop_reason
+
+
+def merge_pages(pages, start_ms, end_ms):
+    """페이지를 합치고 conversationId 기준으로 중복을 확인한 뒤 기간 안의 턴만 고른다."""
+    seen, merged = {}, []
+    dup_same = dup_diff = 0
+    for p in pages:
+        for h in ((p.get("_data") or {}).get("histories") or []):
+            key = h.get("conversationId") or json.dumps(h, sort_keys=True, ensure_ascii=False)
+            if key in seen:
+                if seen[key] == h:
+                    dup_same += 1
+                else:
+                    dup_diff += 1
+                continue
+            seen[key] = h
+            merged.append(h)
+
+    def in_range(h):
+        t = h.get("timestamp")
+        if not isinstance(t, int):
+            return start_ms is None and end_ms is None
+        return (start_ms is None or t >= start_ms) and (end_ms is None or t <= end_ms)
+
+    selected = [h for h in merged if in_range(h)]
+    selected.sort(key=lambda h: h.get("timestamp") or 0, reverse=True)   # API 와 같은 최신순
+    return merged, selected, dup_same, dup_diff
+
+
+def run_collect(args, headers, url):
+    start_ms = to_ms(parse_kst(args.start)) if args.start else None
+    end_ms = to_ms(parse_kst(args.end, end_of_day=True)) if args.end else None
+    if start_ms is not None and end_ms is not None and start_ms > end_ms:
+        sys.exit("[ERROR] --start 가 --end 보다 늦습니다.")
+    if args.end and args.last_indexed_id:
+        print("[WARN] --last-indexed-id 가 지정되어 --end 로 커서를 만들지 않습니다 "
+              "(--end 는 저장 범위 판정에만 씁니다).", file=sys.stderr)
+
+    rng = f"{fmt_ms(start_ms) if start_ms is not None else '처음'} ~ {fmt_ms(end_ms) if end_ms is not None else '최근'}"
+    print(f"=== 연속 조회 (mcqueen_probe {__version__}) ===")
+    print(f"기간(KST): {rng}  /  size={args.size}  /  margin={args.margin}s  /  "
+          f"max-pages={args.max_pages or '제한 없음'}\n")
+
+    pages, stop_reason = collect_pages(args, headers, url, start_ms, end_ms)
+    merged, selected, dup_same, dup_diff = merge_pages(pages, start_ms, end_ms)
+
+    print(f"\n멈춘 이유      : {stop_reason}")
+    print(f"페이지         : {len(pages)}")
+    print(f"수신 턴        : {sum(p.get('turns', 0) for p in pages)} "
+          f"(중복 제거 후 {len(merged)}, 같은 내용 중복 {dup_same}, 내용이 다른 중복 {dup_diff})")
+    print(f"기간 안의 턴   : {len(selected)}"
+          + (f"  ({fmt_ms(selected[-1]['timestamp'])} ~ {fmt_ms(selected[0]['timestamp'])})" if selected else ""))
+
+    if args.save is None:
+        return
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    if args.save == "auto":
+        out_dir = Path.cwd() / "response json" / f"collect_{ts}"
+    else:
+        out_dir = Path(args.save)
+        if out_dir.suffix.lower() == ".json":
+            out_dir = out_dir.with_suffix("")
+    page_dir = out_dir / "pages"
+    page_dir.mkdir(parents=True, exist_ok=True)
+
+    page_meta = []
+    for p in pages:
+        name = f"page_{p['page']:03d}.json"
+        (page_dir / name).write_bytes(p["_body"])        # 서버 응답 본문을 바이트 그대로 저장
+        meta = {k: v for k, v in p.items() if not k.startswith("_")}
+        meta["file"] = f"pages/{name}"
+        page_meta.append(meta)
+
+    last = (pages[-1].get("_data") or {}) if pages else {}
+    combined = {
+        "histories": selected,
+        "hasMore": last.get("hasMore"),
+        "lastIndexedId": last.get("lastIndexedId"),
+        "collection": {
+            "tool": f"mcqueen_probe.py {__version__}",
+            "endpoint": url,
+            "collectedAt": datetime.now(KST).isoformat(timespec="seconds"),
+            "range": {"start": fmt_ms(start_ms) if start_ms is not None else None,
+                      "end": fmt_ms(end_ms) if end_ms is not None else None,
+                      "startMs": start_ms, "endMs": end_ms, "timezone": "KST (UTC+9)",
+                      "basis": "턴의 timestamp(ms)가 start 이상, end 이하"},
+            "size": args.size,
+            "marginSec": args.margin,
+            "stopReason": stop_reason,
+            "turnsReceived": sum(p.get("turns", 0) for p in pages),
+            "turnsUnique": len(merged),
+            "duplicatesSame": dup_same,
+            "duplicatesDifferent": dup_diff,
+            "turnsSelected": len(selected),
+            "pages": page_meta,
+        },
+    }
+    name = "histories"
+    if start_ms is not None or end_ms is not None:
+        s = datetime.fromtimestamp(start_ms / 1000, tz=KST).strftime("%Y%m%d%H%M%S") if start_ms is not None else "begin"
+        e = datetime.fromtimestamp(end_ms / 1000, tz=KST).strftime("%Y%m%d%H%M%S") if end_ms is not None else "now"
+        name += f"_{s}-{e}"
+    out_path = out_dir / f"{name}.json"
+    with out_path.open("w", encoding="utf-8") as f:
+        json.dump(combined, f, ensure_ascii=False, indent=2)
+    print(f"\n[SAVE] 원본 페이지 {len(pages)}개 : {page_dir.resolve()}")
+    print(f"[SAVE] 기간 안의 턴     : {out_path.resolve()}  ({out_path.stat().st_size:,} bytes)")
+
+
 def main():
     ap = argparse.ArgumentParser(
         description=__doc__,
@@ -277,8 +536,27 @@ def main():
         help="응답 JSON 을 파일로 저장. 경로 미지정 시 현재 작업 폴더의 "
         "'response json' 폴더에 자동 파일명(histories_YYYYMMDD_HHMMSS[_커서prefix].json)으로 저장",
     )
+    grp = ap.add_argument_group("연속·기간 조회 (하나라도 지정하면 lastIndexedId 로 이어서 조회)")
+    grp.add_argument("--all", action="store_true",
+                     help="hasMore 가 false 가 될 때까지 이어서 조회")
+    grp.add_argument("--start", metavar="KST",
+                     help="시작 시각(포함). 예: '2026-12-13 00:00'. 이보다 오래된 턴에 도달하면 멈춤")
+    grp.add_argument("--end", metavar="KST",
+                     help="종료 시각(포함). 예: '2026-12-13 23:59:59'. 이 시각 기준으로 첫 커서를 만듦")
+    grp.add_argument("--max-pages", type=int, default=0, metavar="N",
+                     help="최대 요청 횟수 (기본 0 = 제한 없음)")
+    grp.add_argument("--margin", type=int, default=600, metavar="SEC",
+                     help="--end 로 첫 커서를 만들 때 더하는 여유 시간(초). 기본 600")
+    grp.add_argument("--delay", type=float, default=0.5, metavar="SEC",
+                     help="요청 사이 대기 시간(초). 기본 0.5")
+    ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
+    if args.size < 1:
+        sys.exit("[ERROR] --size 는 1 이상이어야 합니다.")
+    if args.margin < 0 or args.delay < 0 or args.max_pages < 0:
+        sys.exit("[ERROR] --margin, --delay, --max-pages 는 0 이상이어야 합니다.")
+    collect_mode = bool(args.all or args.start or args.end or args.max_pages)
 
     cookies = extract_cookies(args.cookies_path, verbose=args.verbose)
 
@@ -321,10 +599,11 @@ def main():
     )
     headers = build_header_order(cookie_header, http2=args.http2)
 
-    if args.http2:
-        prepared, resp = call_histories_h2(headers, url, params)
-    else:
-        prepared, resp = call_histories_h1(headers, url, params)
+    if collect_mode:
+        run_collect(args, headers, url)
+        return
+
+    prepared, resp = send_request(headers, url, params, args.http2)
 
     print("=== Request (실제 전송된 형태) ===")
     print(dump_request(prepared, http2=args.http2))

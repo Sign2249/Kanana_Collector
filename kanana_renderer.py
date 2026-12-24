@@ -16,6 +16,8 @@ Kanana 대화 내역 API 응답(JSON) -> 카나나 채팅방 화면 형태의 HT
 
 재구성 후 원본 JSON의 표시 대상 필드가 화면 텍스트에 모두 나타나는지 자동 대조하고,
 결과(메시지 수, 텍스트 필드 일치 수, 처리하지 못한 형식)를 화면 머리와 콘솔에 출력한다.
+대조는 앱 화면에 해당하는 부분만 본다. 포렌식 주석(파란 상자)과 미지원 형식 상자(빨간 상자)는
+대조에서 빼므로, 처리하지 못한 형식의 텍스트는 불일치로 집계된다.
 """
 
 import argparse
@@ -27,6 +29,8 @@ import re
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from urllib.parse import urlparse
+
+__version__ = "1.1.0"
 
 KST = timezone(timedelta(hours=9))
 WEEKDAYS_KO = ["월", "화", "수", "목", "금", "토", "일"]
@@ -56,6 +60,21 @@ def fmt_full(ms):
 
 def fmt_min(ms):
     return f"{ts_to_dt(ms):%Y-%m-%d %H:%M:%S} KST"
+
+
+# 카카오톡 메시지 ID의 상위 비트(id >> 23)는 2011-11-11 00:00 KST 기준 경과 밀리초다.
+KAKAO_MSGID_EPOCH_MS = 1_320_937_200_000
+
+
+def msgid_note(message_id):
+    """messageId 와 그로부터 산출한 발신 시각(추정)."""
+    try:
+        mid = int(message_id)
+    except (TypeError, ValueError):
+        return f"messageId {esc(str(message_id))}"
+    if mid <= 0:
+        return f"messageId {mid}"
+    return f"messageId {mid} (ID 산출 시각 {fmt_full((mid >> 23) + KAKAO_MSGID_EPOCH_MS)})"
 
 
 # ----------------------------- 마크다운 -----------------------------
@@ -167,6 +186,7 @@ class Ctx:
         self.msg_total = 0
         self.msg_rendered = 0
         self.unknown = collections.Counter()   # 처리하지 못한 role/type/block
+        self.turn_ts = None                    # 현재 턴의 timestamp(ms). 일정 카드 D-day 기준
 
     def unk(self, kind):
         self.unknown[kind] += 1
@@ -246,7 +266,7 @@ def render_reminder(content, ref_ts_ms):
                 btns.append("<button class='rm-btn primary'>채팅 보기</button>")
                 x = dd.get("data", {})
                 notes.append(f"원본 채팅 링크(LINK_KAKAOCHAT): 채팅방 {esc(str(x.get('chatName', dd.get('label', ''))))}"
-                             f" · chatId {x.get('chatId')} · messageId {x.get('messageId')}")
+                             f" · chatId {x.get('chatId')} · {msgid_note(x.get('messageId'))}")
             elif a.get("type") == "QUERY":
                 btns.append(f"<button class='rm-btn'>{esc(dd.get('label', ''))}</button>")
             else:
@@ -430,6 +450,113 @@ def map_svg(places):
             + fx("지도 좌표<br>" + coords))
 
 
+# ----------------------------- 일정 카드 (CALENDAR_BLOCK, 26.10.2) -----------------------------
+# 26.10.2 카나나 웹 클라이언트(kanana.kakao.com/chat 번들, 2026-12-12 단말 WebView 캐시)의
+# 일정 카드 처리를 따른다.
+#   - 상태 문구: status.timestamp 와 말풍선(턴) 시각의 달력 날짜 차이 s 로 정한다.
+#       timestamp 없음 -> '미정', s == 0 -> '오늘', s < 4 -> 'D-s', 그 밖 -> 'M월 d일'.
+#       0 <= s <= 3 이면 파란색 강조.
+#   - 버튼: COMMAND 중 앱이 처리하는 명령만 버튼이 된다. LINK_KAKAOCHAT·LINK_KAKAOROOM 은
+#       label 과 관계없이 '채팅 보기'로, LINK_URL 등은 label 로 표시한다.
+#       REMINDER_DELETE('그만보기')는 처리기가 없어 화면에 나타나지 않는다.
+#   - ⋮ 메뉴: moreMenu.id 가 있으면 표시. 편집하기(subtype reminder), 공유하기(shareable),
+#       톡캘린더 등록하기, 평가하기(trigger ON_DEVICE/AGENT), 삭제하기.
+#   - QUERY 는 카드 아래 문장형 링크.
+
+CAL_CHAT_CMDS = {"LINK_KAKAOCHAT", "LINK_KAKAOROOM"}
+CAL_LABEL_CMDS = {"REMINDER_CREATE", "LINK_URL", "LINK_BOOKING", "PICK_KAKAOROOMS_ANALYSIS",
+                  "REUSE_KAKAOROOMS_ANALYSIS", "PARTNER_YEOGI"}
+TRIGGER_DESC = {"USER": "사용자 요청으로 등록", "ON_DEVICE": "단말에서 대화를 분석해 생성",
+                "AGENT": "에이전트가 생성"}
+
+
+def cal_status(ts_ms, ref_ms):
+    if not ts_ms:
+        return "미정", False
+    d = ts_to_dt(ts_ms)
+    s = (d.date() - ts_to_dt(ref_ms).date()).days if ref_ms else 0
+    emph = 0 <= s <= 3
+    if s == 0:
+        return "오늘", emph
+    if s < 4:
+        return f"D-{s}", emph
+    return f"{d.month}월 {d.day}일", emph
+
+
+def cal_menu(mm, subtype):
+    if not mm.get("id"):
+        return []
+    items = []
+    if subtype == "reminder":
+        items.append("편집하기")
+    if mm.get("shareable"):
+        items.append("공유하기")
+    items.append("톡캘린더 등록하기")
+    if mm.get("trigger") in ("ON_DEVICE", "AGENT"):
+        items.append("평가하기")
+    items.append("삭제하기")
+    return items
+
+
+def render_calendar(b, ctx):
+    m = b.get("message", {}) or {}
+    mm = b.get("moreMenu") or {}
+    md = b.get("metadata") or {}
+    st = m.get("status") or {}
+    status_text, emph = cal_status(st.get("timestamp"), ctx.turn_ts)
+
+    btns, links, notes = [], [], []
+    for a in b.get("actions") or []:
+        dd = a.get("data", {}) or {}
+        cmd = dd.get("command")
+        x = dd.get("data", {}) or {}
+        if a.get("type") == "QUERY":
+            links.append(f"<div class='q-link'>{esc(dd.get('label', ''))}</div>")
+        elif a.get("type") == "SCHEME" or cmd in CAL_LABEL_CMDS:
+            btns.append(f"<button class='cal-btn'>{esc(dd.get('label', ''))}</button>")
+            if cmd == "LINK_URL" and x.get("url"):
+                notes.append(f"LINK_URL {esc(x['url'])}")
+            elif a.get("type") == "SCHEME" and dd.get("scheme"):
+                notes.append(f"SCHEME {esc(dd['scheme'])}")
+        elif cmd in CAL_CHAT_CMDS:
+            btns.append("<button class='cal-btn'>채팅 보기</button>")
+            if cmd == "LINK_KAKAOCHAT":
+                notes.append(f"원본 채팅 링크(LINK_KAKAOCHAT, 원본 label '{esc(str(dd.get('label', '')))}'): "
+                             f"chatId {x.get('chatId')} · {msgid_note(x.get('messageId'))}"
+                             f" · threadId {x.get('threadId')}"
+                             + (f" · chatName '{esc(str(x['chatName']))}'" if x.get("chatName") else ""))
+            else:
+                notes.append(f"LINK_KAKAOROOM talkUserId {esc(str(x.get('talkUserId')))}")
+        else:
+            notes.append(f"화면에 표시되지 않는 동작: {esc(str(cmd or a.get('type')))} "
+                         f"(label '{esc(str(dd.get('label', '')))}'"
+                         + (f", reminderId {esc(str(x['reminderId']))}" if x.get("reminderId") else "") + ")")
+
+    menu = cal_menu(mm, md.get("subtype"))
+    head = (f"<div class='cal-head'><span class='cal-status{' emph' if emph else ''}'>{esc(status_text)}</span>"
+            f"<strong class='cal-title'>{esc(m.get('title') or '')}</strong>"
+            + ("<span class='cal-more'>⋮</span>" if menu else "") + "</div>")
+    desc = f"<div class='cal-desc'>{esc(m.get('description') or '')}</div>" if m.get("description") else ""
+    row = f"<div class='cal-actions'>{''.join(btns)}</div>" if btns else ""
+
+    trig = mm.get("trigger")
+    meta = [f"일정 시각 {fmt_min(st['timestamp'])}" if st.get("timestamp") else "일정 시각 없음"]
+    if st.get("type"):
+        meta.append(f"status.type {esc(str(st['type']))}")
+    if "isAllDay" in mm:
+        meta.append(f"종일 {'예' if mm['isAllDay'] else '아니오'}")
+    if trig:
+        meta.append(f"trigger {esc(str(trig))}" + (f" ({TRIGGER_DESC[trig]})" if trig in TRIGGER_DESC else ""))
+    rid = mm.get("id") or md.get("id")
+    if rid:
+        meta.append(f"{esc(str(mm.get('type') or md.get('subtype') or 'reminder'))}Id {esc(str(rid))}")
+    if menu:
+        meta.append("⋮ 메뉴: " + ", ".join(menu))
+    fx_html = fx("일정 카드(CALENDAR_BLOCK) · " + " · ".join(meta) + ("<br>" + "<br>".join(notes) if notes else ""))
+    return (f"<div class='cal-card'>{head}{desc}{row}</div>"
+            + "".join(links) + fx_html)
+
+
 def render_block(b, ctx):
     t = b.get("type")
     m = b.get("message", {}) or {}
@@ -444,6 +571,8 @@ def render_block(b, ctx):
         return commerce_card(b, ctx)
     if t == "COLLECTION_BLOCK":
         return render_collection(b, ctx)
+    if t == "CALENDAR_BLOCK":
+        return render_calendar(b, ctx)
     ctx.unk(f"block:{t}")
     return fallback(f"UI_CONTENT/{t}", b)
 
@@ -508,6 +637,7 @@ def footer_row(ctx, st, with_icons=True):
 def render_turn(conv, ctx, last_date, last_thread):
     parts = []
     ts_ms = conv["timestamp"]
+    ctx.turn_ts = ts_ms
     dt = ts_to_dt(ts_ms)
     date_str = fmt_date_separator(dt)
     if date_str != last_date:
@@ -620,6 +750,10 @@ def detect_theme(data):
 DISPLAY_KEYS = {"text", "label", "suggestMessage", "title", "description", "name",
                 "salePrice", "discountRate", "markdown", "chatName", "review"}
 NOT_DISPLAYED_PATHS = ("metadata", "tiaraCustomProps", "extra", "moreMenu", "thumbnail.altText")
+# 앱이 label 을 화면에 쓰지 않는 명령: 채팅 이동은 '채팅 보기'로 고정되고, REMINDER_DELETE 는 ⋮ 메뉴 동작이다.
+# 이 명령의 label·chatName 은 화면 대조 대상에서 빼고 포렌식 주석으로만 남긴다.
+NOT_DISPLAYED_COMMANDS = {"LINK_KAKAOCHAT", "LINK_KAKAOROOM", "REMINDER_DELETE"}
+SCREEN_EXCLUDE_RE = re.compile(r"<div class='(?:fx|unknown)[^']*'>.*?</div>", re.S)
 
 
 def norm_md(s):
@@ -637,6 +771,11 @@ def plain(h):
     return re.sub(r"\s+", "", html.unescape(h))
 
 
+def screen_plain(h):
+    """앱 화면에 해당하는 텍스트만: 포렌식 주석과 미지원 형식 상자를 뺀다."""
+    return plain(SCREEN_EXCLUDE_RE.sub(" ", h))
+
+
 def expected_strings(conv):
     out = []
     for m in conv.get("messages", []):
@@ -647,6 +786,8 @@ def expected_strings(conv):
 
         def walk(o, path):
             if isinstance(o, dict):
+                if o.get("command") in NOT_DISPLAYED_COMMANDS:
+                    return
                 for k, v in o.items():
                     walk(v, path + "." + k)
             elif isinstance(o, list):
@@ -666,7 +807,7 @@ def verify(data, theme, images):
     for conv in data.get("histories", []):
         ctx = Ctx(theme, images)
         h, _, _ = render_turn(conv, ctx, None, None)
-        p = plain(h)
+        p = screen_plain(h)
         for where, s in expected_strings(conv):
             n = norm_md(s)
             if not n:
@@ -705,6 +846,16 @@ HTML_TEMPLATE = """<!doctype html>
   .report table { width:100%; border-collapse:collapse; }
   .report td { padding:2px 6px; vertical-align:top; }
   .report td:first-child { white-space:nowrap; color:#3b5a8f; }
+  /* 일정 카드 (CALENDAR_BLOCK) */
+  .cal-card { border:1px solid #e3e5e9; border-radius:16px; padding:16px 16px 14px; margin:12px 0; background:#fff; }
+  .cal-head { display:flex; align-items:baseline; gap:10px; }
+  .cal-status { flex:none; font-size:14px; font-weight:700; color:#6b7078; }
+  .cal-status.emph { color:#2f6bff; }
+  .cal-title { flex:1; font-size:16px; }
+  .cal-more { color:#9aa1ab; }
+  .cal-desc { color:#4a4f57; font-size:14px; margin:6px 0 0; line-height:1.5; }
+  .cal-actions { display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; }
+  .cal-btn { flex:1; background:#f2f3f5; border:none; border-radius:10px; padding:10px 12px; font-size:14px; color:#222; }
   .unknown { color:#b33; background:#fff1f1; border:1px dashed #e08a8a; border-radius:8px; padding:6px 10px; font-size:12.5px; margin:6px 0; }
   .img-ph { display:flex; align-items:center; justify-content:center; background:#eceef1; color:#8a9099; font-size:11px; text-align:center; padding:6px; }
 
@@ -871,7 +1022,15 @@ def render_file(in_path, out_path, theme="auto", meta=True, images=True):
         ("텍스트 필드 대조", f"{ok} / {total} 일치"),
         ("미지원 형식", esc(unk)),
         ("화면 양식", "v2 (26.7.2 이후)" if th == "v2" else "v1 (26.4.x)"),
+        ("대조 기준", "원본의 표시 대상 텍스트가 앱 화면 부분(주석·미지원 상자 제외)에 나타나는지 확인"),
+        ("재구성 도구", f"kanana_renderer.py {__version__}"),
     ]
+    col = data.get("collection") or {}
+    if col:
+        rg = col.get("range") or {}
+        rows.insert(6, ("수집", esc(f"{col.get('tool', '')} · {rg.get('start') or '처음'} ~ {rg.get('end') or '최근'} (KST)"
+                                   f" · 페이지 {len(col.get('pages') or [])} · 수신 턴 {col.get('turnsReceived')}"
+                                   f" · 기간 안 {col.get('turnsSelected')} · 멈춘 이유 {col.get('stopReason')}")))
     report = ("<div class='report fx'><b>Kanana 대화 내역 재구성 정보</b><table>"
               + "".join(f"<tr><td>{k}</td><td>{v}</td></tr>" for k, v in rows) + "</table>"
               + ("<div>대조 불일치:<br>" + "<br>".join(esc(str(x)) for x in missing[:20]) + "</div>" if missing else "")
